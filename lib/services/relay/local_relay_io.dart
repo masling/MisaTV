@@ -29,6 +29,7 @@ import 'range_concurrency.dart';
 import 'relay_access.dart';
 import 'relay_origin.dart';
 import 'stream_cache_io.dart';
+import 'vod_transfer.dart';
 
 part 'http_range_buffer.dart';
 
@@ -263,6 +264,7 @@ class LocalRelay {
     required StreamBlockWriter? blocks,
     required Future<HttpClientResponse?> Function(int) resume,
     int? joinedLength,
+    VodTransfer? transfer,
   }) async {
     final expected = joinedLength ?? upstream.contentLength;
     var pieceEnd = upstream.contentLength;
@@ -325,6 +327,7 @@ class LocalRelay {
           written += chunk.length;
           writer?.add(chunk);
           blocks?.add(chunk);
+          transfer?.received(chunk.length);
           PlaySpeedMeter.instance.add(chunk.length);
           body.add(chunk);
         },
@@ -650,6 +653,18 @@ class LocalRelay {
     }
     _vod[key] = buffer;
     return '$baseUrl/play?vod=$key';
+  }
+
+  VodTransfer? vodTransfer(String url) {
+    final prefix = '$baseUrl/play?vod=';
+    if (!url.startsWith(prefix)) return null;
+    final vod = _vod[url.substring(prefix.length)];
+    if (vod == null || !vod.valid) return null;
+    final stats = vod.stats;
+    stats.width = vod.maxParallel;
+    stats.remembered = vod.control?.remembered;
+    stats.adjustment = vod.control?.adjustment ?? '固定并发';
+    return stats;
   }
 
   void releaseVod(String? url) {
@@ -1152,6 +1167,10 @@ class LocalRelay {
           res,
           requireFullRange: segmentedVideo,
         )) {
+      if (vod != null) {
+        vod.stats.mode = 'HTTP 顺序转发';
+        vod.stats.sequentialHits++;
+      }
       return;
     }
 
@@ -1339,6 +1358,12 @@ class LocalRelay {
 
     if (vod != null && !vod.ready && request.method == 'GET') {
       vod._policy(upstream);
+      vod.stats.mode = looksM3u8
+          ? 'HLS 分片'
+          : looksDash
+          ? 'DASH 分片'
+          : 'HTTP 顺序转发';
+      if (!vod.persist) vod.stats.disk = '响应不允许缓存';
     }
     if (looksM3u8 || looksDash) {
       AppLog.i(
@@ -1529,12 +1554,16 @@ class LocalRelay {
         }
       }
     }
+    if (vod != null && !vod.ready) {
+      vod.stats.sequentialWriter = writer != null || blocks != null;
+    }
     await _forwardPlayBody(
       res,
       upstream,
       sessionUrl,
       writer: writer,
       blocks: blocks,
+      transfer: vod?.stats,
       joinedLength: joinedLength,
       resume: (written) => _resumePlayBody(
         joinedLength: joinedLength,
